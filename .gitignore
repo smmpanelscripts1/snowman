@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+.env.*
+*.log
+lab-report.json
+report.json
+findings.json
+dev.ps1
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
