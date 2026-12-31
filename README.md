@@ -1,5 +1,8 @@
 # Snowman
 
+<img width="975" height="509" alt="image" src="https://github.com/user-attachments/assets/8a2a74d9-3b2b-4750-864b-dac47a01e1e5" />
+
+
 Snowman is a web technology fingerprint scanner. It inspects a target and extracts the stack: language, server, CMS, frameworks, JavaScript libraries, plugins, themes, headers, cookies, TLS, DNS, and version hints.
 
 Use it only on systems you own or have written permission to test.
