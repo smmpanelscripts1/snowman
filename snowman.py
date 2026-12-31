@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import shlex
 import sys
 from pathlib import Path
 
 from pysnowman.console import Theme, prepare_console, print_banner
 from pysnowman.db import Database, load_database
+from pysnowman.diff import diff_reports, load_report, print_diff
 from pysnowman.engine import detect
-from pysnowman.report import print_human, write_json
+from pysnowman.report import build_report, print_findings, print_human
 from pysnowman.scan import DEFAULT_UA, ScanError, ScanOptions, is_plausible_target, scan_target
 
 ROOT = Path(__file__).resolve().parent
@@ -32,13 +34,21 @@ SINGLE_DASH_LONG = {
     "-max-scripts": "--max-scripts",
     "-max-styles": "--max-styles",
     "-url": "--target",
+    "-list": "--list",
+    "-findings": "--findings",
+    "-max-pages": "--max-pages",
+    "-no-crawl": "--no-crawl",
+    "-diff": "--diff",
 }
 
-REPL_COMMANDS = ("help", "scan", "exit", "quit")
+REPL_COMMANDS = ("help", "scan", "findings", "diff", "exit", "quit")
 
 HELP_COMMANDS = [
     ("scan -t <url> [options]", "Scan a target and print the technology fingerprint"),
+    ("scan -l <file> [options]", "Scan every URL listed in a file"),
     ("<url>", "Shortcut for scan -t <url>"),
+    ("findings", "Show the CVE-ready findings from the last scan"),
+    ("diff <old.json> <new.json>", "Compare two saved scan reports"),
     ("help [topic]", "Show this help, or help scan / help flags"),
     ("exit, quit, q", "Leave the interactive console"),
 ]
@@ -49,8 +59,12 @@ HELP_FLAGS = [
     ("-th, -thread, --thread <n>", "Worker threads. Default 32, range 1-256"),
     ("-to, -timeout, --timeout <s>", "HTTP request timeout in seconds. Default 15"),
     ("-d, -deep, --deep", "Also request fingerprint probe paths"),
+    ("-l, -list, --list <file>", "Scan every URL in a text file, one target per line"),
     ("-ms, -max-scripts, --max-scripts <n>", "How many JavaScript files to download. Default 16"),
     ("-mst, -max-styles, --max-styles <n>", "How many stylesheets to download. Default 8"),
+    ("--max-pages <n>", "Same-origin pages to crawl. Default 8"),
+    ("--no-crawl", "Scan only the first page"),
+    ("--findings", "Print the findings list, including CVE-ready rows"),
     ("-ua, -user-agent, --user-agent <s>", "Custom HTTP User-Agent string"),
     ("-k, -insecure, --insecure", "Accept invalid or self-signed TLS certificates"),
     ("-j, -json, --json", "Print the full report as JSON"),
@@ -63,6 +77,9 @@ HELP_EXAMPLES = [
     "scan -t http://127.0.0.1:8080",
     "scan -t http://127.0.0.1:8080 -th 32 -d",
     "scan -target http://127.0.0.1:8080 -thread 16 -o report.json",
+    "scan -l targets.txt -o batch.json",
+    "findings",
+    "diff old.json new.json",
     "http://127.0.0.1:8080",
     "scan -t https://example.com -j",
 ]
@@ -149,7 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
             "examples:\n"
             "  python snowman.py\n"
             "  python snowman.py -t http://127.0.0.1:8080 -th 32\n"
-            "  python snowman.py -target http://127.0.0.1:8080 -thread 16 -d -o report.json"
+            "  python snowman.py -target http://127.0.0.1:8080 -thread 16 -d -o report.json\n"
+            "  python snowman.py -l targets.txt -o batch.json\n"
+            "  python snowman.py --diff old.json new.json"
         ),
     )
     parser.add_argument("url", nargs="?", help="Target URL")
@@ -166,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-d", "--deep", action="store_true", help="Also request fingerprint probe paths")
     parser.add_argument("-ms", "--max-scripts", type=int, default=16, help="JavaScript files to download (default: 16)")
     parser.add_argument("-mst", "--max-styles", type=int, default=8, help="Stylesheets to download (default: 8)")
+    parser.add_argument("-l", "--list", dest="list_file", help="Text file with one target URL per line")
+    parser.add_argument("--max-pages", type=int, default=8, help="Same-origin pages to crawl (default: 8)")
+    parser.add_argument("--no-crawl", action="store_true", help="Scan only the first page")
+    parser.add_argument("--findings", action="store_true", help="Print findings, including CVE-ready rows")
+    parser.add_argument("--diff", nargs=2, metavar=("OLD", "NEW"), help="Compare two saved JSON reports")
     return parser
 
 
@@ -184,19 +208,25 @@ def target_from_args(args: argparse.Namespace) -> str | None:
     return args.target or args.url_flag or args.url
 
 
-def run_scan(args: argparse.Namespace, db: Database, theme: Theme) -> None:
-    target = target_from_args(args)
-    if not target:
-        raise ValueError("target URL is required")
-    if not is_plausible_target(target):
-        raise ValueError(f"invalid target URL: {target}")
+def load_targets(path: str) -> list[str]:
+    file_path = Path(path)
+    if not file_path.exists():
+        raise ValueError(f"target list not found: {path}")
+    targets = []
+    for raw in file_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not is_plausible_target(line):
+            raise ValueError(f"invalid target URL: {line}")
+        targets.append(line)
+    if not targets:
+        raise ValueError(f"target list is empty: {path}")
+    return targets
 
-    threads = clamp_threads(args.thread)
-    if not args.json:
-        print(theme.dim(f"scanning {target}"))
-        print(theme.dim(f"threads: {threads}"))
 
-    opts = ScanOptions(
+def make_options(args: argparse.Namespace, threads: int) -> ScanOptions:
+    return ScanOptions(
         timeout=args.timeout,
         user_agent=args.user_agent or DEFAULT_UA,
         insecure=args.insecure,
@@ -204,33 +234,94 @@ def run_scan(args: argparse.Namespace, db: Database, theme: Theme) -> None:
         max_scripts=args.max_scripts,
         max_styles=args.max_styles,
         threads=threads,
+        crawl=not args.no_crawl,
+        max_pages=max(1, args.max_pages),
     )
+
+
+def scan_one(target: str, args: argparse.Namespace, db: Database, theme: Theme) -> dict:
+    threads = clamp_threads(args.thread)
+    if not args.json:
+        print(theme.dim(f"scanning {target}"))
+        print(theme.dim(f"threads: {threads}"))
+
     probe_paths = [
         path
         for tech in db.technologies
         for path, _pattern in tech.probe
         if path.startswith("/")
     ]
-    data = scan_target(target, opts, probe_paths)
+    data = scan_target(target, make_options(args, threads), probe_paths)
     if not args.json:
         for note in data.notes:
             print(theme.yellow(note))
     techs = detect(db, data, threads=threads)
+    return build_report(data, techs), data, techs
 
-    if args.json or args.output:
-        payload = write_json(args.output, data, techs)
+
+def run_scan(args: argparse.Namespace, db: Database, theme: Theme, emit: bool = True) -> dict:
+    target = target_from_args(args)
+    if not target:
+        raise ValueError("target URL is required")
+    if not is_plausible_target(target):
+        raise ValueError(f"invalid target URL: {target}")
+
+    report, data, techs = scan_one(target, args, db, theme)
+
+    if emit:
         if args.json:
-            print(payload)
-        elif args.output:
-            print(theme.green(f"wrote {args.output}"))
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        elif args.findings:
+            print(json.dumps(report["findings"], indent=2, ensure_ascii=False))
+        else:
+            print_human(theme, data, techs, len(db.technologies))
 
-    if not args.json:
-        print_human(theme, data, techs, len(db.technologies))
+        if args.output:
+            Path(args.output).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            if not args.json:
+                print(theme.green(f"wrote {args.output}"))
+    return report
+
+
+def run_batch(args: argparse.Namespace, db: Database, theme: Theme) -> list[dict]:
+    targets = load_targets(args.list_file)
+    reports = []
+    for index, target in enumerate(targets, start=1):
+        if not args.json:
+            print(theme.violet(f"[{index}/{len(targets)}]"))
+        child = argparse.Namespace(**{
+            **vars(args),
+            "target": target,
+            "url": None,
+            "url_flag": None,
+            "output": None,
+            "list_file": None,
+        })
+        reports.append(run_scan(child, db, theme, emit=not args.json))
+        if not args.json:
+            print()
+    if args.output:
+        Path(args.output).write_text(json.dumps(reports, indent=2, ensure_ascii=False), encoding="utf-8")
+        if not args.json:
+            print(theme.green(f"wrote {args.output}"))
+    if args.json:
+        print(json.dumps(reports, indent=2, ensure_ascii=False))
+    return reports
+
+
+def run_diff(old_path: str, new_path: str, theme: Theme, as_json: bool = False) -> dict:
+    result = diff_reports(load_report(old_path), load_report(new_path))
+    if as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print_diff(theme, result)
+    return result
 
 
 def repl(theme: Theme, db: Database) -> int:
     print(theme.dim("interactive console  ·  type help or exit"))
     print()
+    last_report: dict | None = None
     while True:
         try:
             line = input(theme.pink("snowman> ")).strip()
@@ -266,6 +357,24 @@ def repl(theme: Theme, db: Database) -> int:
         if head_l in {"-h", "--help", "-help"}:
             print_help(theme)
             continue
+        if head_l == "findings":
+            if not last_report:
+                print("snowman: no scan yet")
+            else:
+                print_findings(theme, last_report.get("findings") or [])
+            print()
+            continue
+        if head_l == "diff":
+            if len(tokens) != 3:
+                print("snowman: diff requires two report files")
+                print("example: diff old.json new.json")
+                continue
+            try:
+                run_diff(tokens[1], tokens[2], theme)
+            except Exception as exc:
+                print(f"snowman: {exc}")
+            print()
+            continue
         if head_l == "scan":
             tokens = tokens[1:]
             if tokens and tokens[0].lower() in {"-h", "--help", "-help"}:
@@ -293,6 +402,13 @@ def repl(theme: Theme, db: Database) -> int:
 
         try:
             args = parse_args(tokens)
+            if args.diff:
+                run_diff(args.diff[0], args.diff[1], theme, as_json=args.json)
+                continue
+            if args.list_file:
+                reports = run_batch(args, db, theme)
+                last_report = reports[-1] if reports else last_report
+                continue
             target = target_from_args(args)
             if not target:
                 print("snowman: target URL is required")
@@ -300,7 +416,7 @@ def repl(theme: Theme, db: Database) -> int:
             if not is_plausible_target(target):
                 print(f"snowman: invalid target URL: {target}")
                 continue
-            run_scan(args, db, theme)
+            last_report = run_scan(args, db, theme)
         except SystemExit:
             print("snowman: invalid command, type help")
         except KeyboardInterrupt:
@@ -316,13 +432,17 @@ def main() -> int:
     prepare_console()
     args = parse_args()
     theme = Theme(force_off=args.no_color or args.json)
-    oneshot = target_from_args(args) is not None
+    oneshot = bool(args.diff or args.list_file or target_from_args(args))
 
     try:
+        if args.diff:
+            run_diff(args.diff[0], args.diff[1], theme, as_json=args.json)
+            return 0
+
         if not args.json and not args.no_banner:
             print_banner(theme)
 
-        if oneshot:
+        if oneshot and not args.list_file:
             target = target_from_args(args)
             if not target:
                 raise SystemExit("target URL is required")
@@ -335,6 +455,9 @@ def main() -> int:
         if not args.json:
             print(theme.dim(f"loaded {len(db.technologies)} technology fingerprints"))
 
+        if args.list_file:
+            run_batch(args, db, theme)
+            return 0
         if oneshot:
             run_scan(args, db, theme)
             return 0

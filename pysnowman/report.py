@@ -5,10 +5,12 @@ from collections import defaultdict
 from pathlib import Path
 
 from .console import Theme
+from .findings import build_findings, cve_payload
 from .scan import ScanData
 
 
 def build_report(data: ScanData, techs: list[dict]) -> dict:
+    findings = build_findings(techs)
     return {
         "tool": "snowman",
         "target": data.input_url,
@@ -30,7 +32,10 @@ def build_report(data: ScanData, techs: list[dict]) -> dict:
         "security_headers": data.security_headers,
         "comments": data.comments,
         "robots": data.robots,
+        "pages": data.pages,
         "technologies": techs,
+        "findings": findings,
+        "cve_payload": cve_payload(findings),
     }
 
 
@@ -54,6 +59,8 @@ def print_human(theme: Theme, data: ScanData, techs: list[dict], db_len: int) ->
         print(f"{theme.cyan('lang')}    {theme.white(data.lang)}")
     if data.ips:
         print(f"{theme.cyan('ips')}     {theme.white(', '.join(data.ips))}")
+    if data.pages:
+        print(f"{theme.cyan('pages')}   {theme.white(str(len(data.pages)))}")
 
     section(theme, "technologies")
     if not techs:
@@ -66,13 +73,35 @@ def print_human(theme: Theme, data: ScanData, techs: list[dict], db_len: int) ->
             print(f"  {theme.violet(cat)}")
             for tech in items:
                 ver = f" {tech['version']}" if tech.get("version") else ""
-                print(f"    {theme.white(tech['name'])}{theme.cyan(ver)}  {theme.dim(str(tech['confidence']) + '%')}")
+                source = tech.get("source") or "observed"
+                print(
+                    f"    {theme.white(tech['name'])}{theme.cyan(ver)}  "
+                    f"{theme.dim(str(tech['confidence']) + '%')}  {theme.dim(source)}"
+                )
+                if tech.get("cpe"):
+                    print(f"      {theme.dim(tech['cpe'])}")
+                if tech.get("version_source"):
+                    print(f"      {theme.dim('version from ' + tech['version_source'])}")
                 if tech.get("evidence"):
                     print(f"      {theme.dim(tech['evidence'][0])}")
+
+    findings = build_findings(techs)
+    ready = [item for item in findings if item.get("cve_ready")]
+    section(theme, "findings")
+    print(f"  {theme.white(str(len(findings)))} findings    {theme.green(str(len(ready)) + ' CVE-ready')}")
+    for item in findings:
+        ver = f" {item['version']}" if item.get("version") else ""
+        mark = theme.green("cve-ready") if item.get("cve_ready") else theme.yellow(item.get("source") or "observed")
+        print(f"  {mark}  {theme.white(item['name'])}{theme.cyan(ver)}")
 
     section(theme, "stack clues")
     kv_list(theme, "wordpress plugins", format_named(data.wordpress_plugins))
     kv_list(theme, "wordpress themes", format_named(data.wordpress_themes))
+
+    if data.pages and len(data.pages) > 1:
+        section(theme, "crawled pages")
+        for page in data.pages:
+            print(f"  {theme.white(page)}")
 
     section(theme, "javascript")
     if not data.scripts:
@@ -147,6 +176,17 @@ def print_human(theme: Theme, data: ScanData, techs: list[dict], db_len: int) ->
     print(theme.dim(f"snowman extracted {len(techs)} technologies from {data.final_url}"))
 
 
+def print_findings(theme: Theme, findings: list[dict]) -> None:
+    ready = [item for item in findings if item.get("cve_ready")]
+    print(theme.pink("▸ findings"))
+    print(f"  {theme.white(str(len(findings)))} findings    {theme.green(str(len(ready)) + ' CVE-ready')}")
+    for item in findings:
+        ver = f" {item['version']}" if item.get("version") else ""
+        mark = theme.green("cve-ready") if item.get("cve_ready") else theme.yellow(item.get("source") or "observed")
+        extra = f"  {item['cpe']}" if item.get("cpe") else ""
+        print(f"  {mark}  {theme.white(item['name'])}{theme.cyan(ver)}{theme.dim(extra)}")
+
+
 def section(theme: Theme, title: str) -> None:
     print()
     print(theme.pink(f"▸ {title}"))
@@ -163,8 +203,10 @@ def kv_list(theme: Theme, title: str, items: list[str]) -> None:
 def format_named(items: list[dict]) -> list[str]:
     out = []
     for item in items:
+        label = item["name"]
         if item.get("version"):
-            out.append(f"{item['name']} {item['version']}")
-        else:
-            out.append(item["name"])
+            label += f" {item['version']}"
+        if item.get("version_source"):
+            label += f"  ({item['version_source']})"
+        out.append(label)
     return out

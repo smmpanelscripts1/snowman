@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import dns.resolver
 import requests
@@ -44,6 +44,8 @@ class ScanOptions:
     max_scripts: int = 16
     max_styles: int = 8
     threads: int = 32
+    crawl: bool = True
+    max_pages: int = 8
 
 
 @dataclass
@@ -79,6 +81,7 @@ class ScanData:
     security_headers: list[dict[str, Any]] = field(default_factory=list)
     ips: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    pages: list[str] = field(default_factory=list)
 
     def header_values(self, name: str) -> list[str]:
         return self.headers.get(name.lower(), [])
@@ -232,6 +235,9 @@ def scan_target(target: str, opts: ScanOptions, probe_paths: list[str]) -> ScanD
     data.cookies = collect_cookies(resp)
     data.html = resp.text[:5_000_000]
     parse_html(data)
+    data.pages = [data.final_url]
+    if opts.crawl:
+        crawl_site(session, data, opts)
 
     host = urlparse(data.final_url).hostname or ""
     data.dns = lookup_dns(host)
@@ -242,6 +248,7 @@ def scan_target(target: str, opts: ScanOptions, probe_paths: list[str]) -> ScanD
     fetch_side_files(session, data, opts)
     download_assets(session, data, opts)
     extract_wordpress(data)
+    enrich_wordpress_versions(session, data, opts)
     data.security_headers = [
         {
             "name": name,
@@ -324,7 +331,7 @@ def parse_html(data: ScanData) -> None:
     for script in soup.find_all("script"):
         src = script.get("src")
         if src:
-            data.scripts.append({"url": src, "kind": "script", "version_hints": version_hints(src)})
+            data.scripts.append({"url": src, "kind": "script", "version_hints": version_hints(src), "banner_versions": [], "banner_hits": []})
         elif script.string:
             data.inline_scripts += script.string + "\n"
 
@@ -406,8 +413,11 @@ def download_assets(session: requests.Session, data: ScanData, opts: ScanOptions
         text = fetch_text(local, urljoin(data.final_url, script["url"]), opts)
         if not text:
             return
+        banners = mine_js_banners(text)
         with lock:
-            for hint in mine_js_versions(text):
+            script["banner_hits"] = banners
+            script["banner_versions"] = [item["version"] for item in banners]
+            for hint in script["banner_versions"] + mine_js_versions(text):
                 if hint not in script["version_hints"]:
                     script["version_hints"].append(hint)
             data.downloaded_js += text + "\n"
@@ -420,23 +430,34 @@ def download_assets(session: requests.Session, data: ScanData, opts: ScanOptions
                 data.downloaded_css += text + "\n"
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(fetch_script, data.scripts[: opts.max_scripts]))
-        list(pool.map(fetch_style, data.styles[: opts.max_styles]))
+        script_limit = max(opts.max_scripts, 24) if opts.crawl else opts.max_scripts
+        style_limit = max(opts.max_styles, 12) if opts.crawl else opts.max_styles
+        list(pool.map(fetch_script, data.scripts[:script_limit]))
+        list(pool.map(fetch_style, data.styles[:style_limit]))
+
+
+JS_BANNERS = [
+    ("jquery", r"(?i)jquery(?:\.js)?\s+v?(\d+\.\d+\.\d+)"),
+    ("bootstrap", r"(?i)bootstrap\s+v?(\d+\.\d+\.\d+)"),
+    ("woocommerce", r"(?i)woocommerce\s+v?(\d+\.\d+\.\d+)"),
+    ("contact-form-7", r"(?i)contact form 7\s+v?(\d+\.\d+\.\d+)"),
+    ("react", r"(?i)react(?:\.production)?(?:\.min)?\.js.*?(\d+\.\d+\.\d+)"),
+    ("vue", r"(?i)vue(?:\.runtime)?(?:\.global)?(?:\.prod)?.*?(\d+\.\d+\.\d+)"),
+]
+
+
+def mine_js_banners(js: str) -> list[dict[str, str]]:
+    found = []
+    sample = js[:80_000]
+    for product, pat in JS_BANNERS:
+        match = re.search(pat, sample)
+        if match:
+            found.append({"product": product, "version": match.group(1)})
+    return found
 
 
 def mine_js_versions(js: str) -> list[str]:
-    banners = [
-        r"(?i)jquery(?:\.js)?\s+v?(\d+\.\d+\.\d+)",
-        r"(?i)bootstrap\s+v?(\d+\.\d+\.\d+)",
-        r"(?i)react(?:\.production)?(?:\.min)?\.js.*?(\d+\.\d+\.\d+)",
-        r"(?i)vue(?:\.runtime)?(?:\.global)?(?:\.prod)?.*?(\d+\.\d+\.\d+)",
-    ]
-    found = []
-    for pat in banners:
-        match = re.search(pat, js)
-        if match:
-            found.append(match.group(1))
-    return found
+    return [item["version"] for item in mine_js_banners(js)]
 
 
 def extract_wordpress(data: ScanData) -> None:
@@ -447,8 +468,177 @@ def extract_wordpress(data: ScanData) -> None:
         plugins[name] = ver
     for name, ver in re.findall(r"/wp-content/themes/([A-Za-z0-9_-]+)/[^\"' ]+\?ver=([0-9.]+)", hay, re.I):
         themes[name] = ver
-    data.wordpress_plugins = [{"name": n, "version": v} for n, v in sorted(plugins.items())]
-    data.wordpress_themes = [{"name": n, "version": v} for n, v in sorted(themes.items())]
+    data.wordpress_plugins = [
+        {
+            "name": n,
+            "version": v,
+            "version_source": "asset-query" if v else None,
+            "version_confidence": 60 if v else None,
+        }
+        for n, v in sorted(plugins.items())
+    ]
+    data.wordpress_themes = [
+        {
+            "name": n,
+            "version": v,
+            "version_source": "asset-query" if v else None,
+            "version_confidence": 60 if v else None,
+        }
+        for n, v in sorted(themes.items())
+    ]
+
+
+SKIP_CRAWL_EXT = {
+    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".css", ".js",
+    ".woff", ".woff2", ".ttf", ".map", ".pdf", ".zip", ".mp4", ".webm",
+}
+
+
+def origin_key(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "http").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def normalize_page_url(url: str) -> str:
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    return urlunparse((parsed.scheme, parsed.netloc, path, "", parsed.query, ""))
+
+
+def crawl_site(session: requests.Session, data: ScanData, opts: ScanOptions) -> None:
+    limit = max(1, opts.max_pages)
+    seen = {normalize_page_url(data.final_url)}
+    queue = collect_links(data.final_url, data.html)
+    origin = origin_key(data.final_url)
+
+    while queue and len(data.pages) < limit:
+        url = queue.pop(0)
+        key = normalize_page_url(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        if origin_key(url) != origin:
+            continue
+        try:
+            resp = session.get(url, timeout=opts.timeout, allow_redirects=True)
+        except requests.RequestException:
+            continue
+        if not resp.ok or not resp.text:
+            continue
+        final = resp.url
+        if origin_key(final) != origin:
+            continue
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "html" not in content_type and "<html" not in resp.text[:400].lower():
+            continue
+        html = resp.text[:1_500_000]
+        merge_page(data, html, final)
+        data.pages.append(final)
+        for link in collect_links(final, html):
+            if normalize_page_url(link) not in seen:
+                queue.append(link)
+
+
+def collect_links(base: str, html: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    links = []
+    origin = origin_key(base)
+    for tag in soup.find_all("a", href=True):
+        href = str(tag.get("href") or "").strip()
+        if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
+            continue
+        absolute = urljoin(base, href)
+        parsed = urlparse(absolute)
+        if parsed.scheme not in {"http", "https"}:
+            continue
+        if origin_key(absolute) != origin:
+            continue
+        ext = Path_suffix(parsed.path)
+        if ext in SKIP_CRAWL_EXT:
+            continue
+        links.append(normalize_page_url(absolute))
+    return links
+
+
+def Path_suffix(path: str) -> str:
+    name = (path or "").rsplit("/", 1)[-1]
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[-1].lower()
+
+
+def merge_page(data: ScanData, html: str, page_url: str) -> None:
+    data.html += f"\n<!-- snowman-page:{page_url} -->\n" + html
+    soup = BeautifulSoup(html, "html.parser")
+    seen_scripts = {item["url"] for item in data.scripts}
+    seen_styles = {item["url"] for item in data.styles}
+
+    for script in soup.find_all("script"):
+        src = script.get("src")
+        if src and src not in seen_scripts:
+            data.scripts.append({"url": src, "kind": "script", "version_hints": version_hints(src), "banner_versions": [], "banner_hits": []})
+            seen_scripts.add(src)
+        elif script.string:
+            data.inline_scripts += script.string + "\n"
+
+    for link in soup.find_all("link", href=True):
+        rel = " ".join(link.get("rel") or []).lower()
+        href = link.get("href") or ""
+        if ("stylesheet" in rel or href.endswith(".css") or ".css?" in href) and href not in seen_styles:
+            data.styles.append({"url": href, "kind": "style", "version_hints": version_hints(href)})
+            seen_styles.add(href)
+
+    for meta in soup.find_all("meta"):
+        key = meta.get("name") or meta.get("property") or meta.get("http-equiv") or ""
+        key = str(key).strip().lower()
+        content = meta.get("content")
+        if key and content:
+            values = data.meta.setdefault(key, [])
+            text = str(content)
+            if text not in values:
+                values.append(text)
+
+    data.text += " " + soup.get_text(" ", strip=True)
+    for comment in extract_comments(html):
+        if comment not in data.comments:
+            data.comments.append(comment)
+
+
+def enrich_wordpress_versions(session: requests.Session, data: ScanData, opts: ScanOptions) -> None:
+    for item in data.wordpress_plugins:
+        body = fetch_text(session, urljoin(data.final_url, f"/wp-content/plugins/{item['name']}/readme.txt"), opts)
+        version = parse_readme_version(body)
+        if version:
+            item["version"] = version
+            item["version_source"] = "readme.txt"
+            item["version_confidence"] = 96
+    for item in data.wordpress_themes:
+        body = fetch_text(session, urljoin(data.final_url, f"/wp-content/themes/{item['name']}/style.css"), opts)
+        version = parse_theme_version(body)
+        if version:
+            item["version"] = version
+            item["version_source"] = "style.css"
+            item["version_confidence"] = 96
+
+
+def parse_readme_version(text: str) -> str | None:
+    if not text:
+        return None
+    match = re.search(r"(?im)^stable tag:\s*([0-9][0-9A-Za-z._-]*)", text)
+    if match and match.group(1).lower() != "trunk":
+        return match.group(1)
+    match = re.search(r"(?im)^version:\s*([0-9][0-9A-Za-z._-]*)", text)
+    return match.group(1) if match else None
+
+
+def parse_theme_version(text: str) -> str | None:
+    if not text:
+        return None
+    match = re.search(r"(?im)^version:\s*([0-9][0-9A-Za-z._-]*)", text)
+    return match.group(1) if match else None
 
 
 def default_probes(data: ScanData) -> list[str]:

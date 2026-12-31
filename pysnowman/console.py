@@ -94,7 +94,7 @@ def print_banner(theme: Theme) -> None:
         else:
             print(line)
     print(gradient_text(theme, "                 web technology fingerprint scanner"))
-    print(theme.dim("                 authorized reconnaissance  ·  v0.1.0"))
+    print(theme.dim("                 authorized reconnaissance  ·  v0.2.0"))
     print()
 
 

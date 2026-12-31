@@ -9,6 +9,10 @@ venv/
 lab-report.json
 report.json
 findings.json
+batch.json
+old.json
+new.json
+/*.json
 dev.ps1
 .idea/
 .vscode/

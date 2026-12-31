@@ -22,6 +22,8 @@ class Acc:
     confidence: int = 0
     versions: set[str] = field(default_factory=set)
     evidence: list[str] = field(default_factory=list)
+    version_hits: list[tuple[str, int, str]] = field(default_factory=list)
+    implied_only: bool = False
 
 
 def detect(db: Database, data: ScanData, threads: int = 32) -> list[dict]:
@@ -42,16 +44,22 @@ def detect(db: Database, data: ScanData, threads: int = 32) -> list[dict]:
     apply_implies(db, found)
     apply_excludes(db, found)
     apply_requires(db, found)
+    apply_inventory_versions(found, data)
 
     out = []
     for name, acc in found.items():
         tech = by_name.get(name)
         if not tech:
             continue
+        version, version_confidence, version_source = pick_version_hit(acc)
+        source = "implied" if acc.implied_only else "observed"
         out.append(
             {
                 "name": name,
-                "version": pick_version(acc.versions),
+                "version": version,
+                "version_confidence": version_confidence,
+                "version_source": version_source,
+                "source": source,
                 "confidence": min(100, acc.confidence),
                 "categories": [db.category_name(cid) for cid in tech.cats],
                 "website": tech.website,
@@ -154,10 +162,50 @@ def consider(acc: Acc, pattern: Pattern, haystack: str, evidence: str) -> None:
 
 def add_hit(acc: Acc, hit: MatchHit, evidence: str) -> None:
     acc.confidence += hit.confidence
+    acc.implied_only = False
     if hit.version:
-        acc.versions.add(hit.version)
+        note_version(acc, hit.version, version_confidence_for(evidence, hit.version), version_source_for(evidence))
     if len(acc.evidence) < 12 and evidence not in acc.evidence:
         acc.evidence.append(evidence)
+
+
+def note_version(acc: Acc, version: str, confidence: int, source: str) -> None:
+    version = (version or "").strip()
+    if not version:
+        return
+    acc.versions.add(version)
+    acc.version_hits.append((version, confidence, source))
+
+
+def version_source_for(evidence: str) -> str:
+    if evidence.startswith("header:"):
+        return "header"
+    if evidence.startswith("meta:"):
+        return "meta"
+    if evidence.startswith("scriptSrc:"):
+        return "asset-query" if "?ver=" in evidence or "version=" in evidence.lower() else "script-src"
+    if evidence.startswith("probe:"):
+        return "probe"
+    if evidence.startswith("implied by "):
+        return "implied"
+    return "fingerprint"
+
+
+def version_confidence_for(evidence: str, version: str) -> int:
+    source = version_source_for(evidence)
+    scores = {
+        "header": 88,
+        "meta": 86,
+        "probe": 84,
+        "script-src": 74,
+        "asset-query": 60,
+        "fingerprint": 72,
+        "implied": 20,
+    }
+    score = scores.get(source, 70)
+    if version.count(".") >= 2:
+        score = min(100, score + 4)
+    return score
 
 
 def match_dom(acc: Acc, rule: DomRule, soup: BeautifulSoup) -> None:
@@ -239,16 +287,19 @@ def apply_implies(db: Database, found: dict[str, Acc]) -> None:
             if not tech:
                 continue
             for rel in tech.implies:
-                if rel.name not in found:
-                    found[rel.name] = Acc()
+                created = rel.name not in found
+                if created:
+                    found[rel.name] = Acc(implied_only=True)
                     changed = True
                 entry = found[rel.name]
                 before = entry.confidence
                 entry.confidence = max(entry.confidence, min(rel.confidence, min(100, acc.confidence)))
                 if rel.version:
-                    entry.versions.add(rel.version)
+                    note_version(entry, rel.version, 20, "implied")
                 if len(entry.evidence) < 8:
                     entry.evidence.append(f"implied by {name}")
+                if created:
+                    entry.implied_only = True
                 if entry.confidence != before:
                     changed = True
 
@@ -268,6 +319,66 @@ def pick_version(versions: set[str]) -> str | None:
     if not versions:
         return None
     return max(versions, key=lambda v: (v.count("."), len(v)))
+
+
+def pick_version_hit(acc: Acc) -> tuple[str | None, int | None, str | None]:
+    if not acc.version_hits:
+        version = pick_version(acc.versions)
+        return version, (40 if version else None), ("fingerprint" if version else None)
+    best = max(acc.version_hits, key=lambda item: (item[1], item[0].count("."), len(item[0])))
+    return best[0], best[1], best[2]
+
+
+def slug_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+
+
+def compact_name(value: str) -> str:
+    return slug_name(value).replace("-", "")
+
+
+def find_acc(found: dict[str, Acc], name: str) -> Acc | None:
+    wanted = slug_name(name)
+    compact = compact_name(name)
+    for tech_name, acc in found.items():
+        if slug_name(tech_name) == wanted or compact_name(tech_name) == compact:
+            return acc
+    return None
+
+
+def apply_inventory_versions(found: dict[str, Acc], data: ScanData) -> None:
+    by_slug = {slug_name(name): acc for name, acc in found.items()}
+    for name, acc in found.items():
+        by_slug.setdefault(compact_name(name), acc)
+
+    for item in data.wordpress_plugins + data.wordpress_themes:
+        acc = find_acc(found, item.get("name") or "")
+        if not acc or not item.get("version"):
+            continue
+        source = item.get("version_source") or "wordpress"
+        confidence = int(item.get("version_confidence") or 80)
+        note_version(acc, str(item["version"]), confidence, source)
+        evidence = f"{source}:{item['name']}={item['version']}"
+        if evidence not in acc.evidence:
+            acc.evidence.append(evidence)
+        acc.implied_only = False
+
+    for script in data.scripts:
+        hits = script.get("banner_hits") or []
+        url = script.get("url") or ""
+        for hit in hits:
+            product = slug_name(hit.get("product") or "")
+            version = str(hit.get("version") or "")
+            if not product or not re.fullmatch(r"\d+\.\d+(?:\.\d+){0,3}", version):
+                continue
+            acc = find_acc(found, product)
+            if not acc:
+                continue
+            note_version(acc, version, 95, "js-banner")
+            evidence = f"js-banner:{url}={version}"
+            if evidence not in acc.evidence:
+                acc.evidence.append(evidence)
+            acc.implied_only = False
 
 
 def unique_keep(items: list[str], limit: int) -> list[str]:
